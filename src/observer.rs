@@ -1,5 +1,6 @@
 use crate::auto_channel::AutoChannelInstance;
 use crate::configure::Config;
+use crate::plugins::{UmamiEvent, UmamiHelper, UserEvent};
 use crate::socketlib::SocketConn;
 use crate::types::EventHelperTrait;
 use crate::{DEFAULT_OBSERVER_NICKNAME, OBSERVER_NICKNAME_OVERRIDE};
@@ -18,11 +19,39 @@ pub enum PrivateMessageRequest {
     Terminate,
 }
 
+/// Everything the observer knows about a connected client.
+#[derive(Clone, Debug)]
+pub struct ClientState {
+    nickname: String,
+    is_server_query: bool,
+    unique_identifier: String,
+    database_id: Option<i64>,
+    country: Option<String>,
+    channel_id: i64,
+    /// Unix timestamp of the connection, `None` for clients found at startup.
+    joined_at: Option<i64>,
+}
+
+impl ClientState {
+    fn user_event(&self, client_id: i64, timestamp: i64) -> UserEvent {
+        UserEvent {
+            client_id,
+            unique_identifier: self.unique_identifier.clone(),
+            database_id: self.database_id,
+            nickname: self.nickname.clone(),
+            channel_id: self.channel_id,
+            country: self.country.clone(),
+            timestamp,
+        }
+    }
+}
+
 struct Arguments<'a> {
     ignore_list: &'a [String],
     monitor_channel: &'a AutoChannelInstance,
     whitelist_ip: &'a [String],
     telegram_sender: &'a BindTelegramHelper,
+    umami: &'a UmamiHelper,
     current_time: &'a str,
     tracker_controller: &'a (dyn EventHelperTrait + Send + Sync),
     thread_id: &'a str,
@@ -41,6 +70,9 @@ impl<'a> Arguments<'a> {
     pub fn telegram_sender(&self) -> &'a BindTelegramHelper {
         self.telegram_sender
     }
+    pub fn umami(&self) -> &'a UmamiHelper {
+        self.umami
+    }
     pub fn current_time(&self) -> &'a str {
         self.current_time
     }
@@ -53,11 +85,13 @@ impl<'a> Arguments<'a> {
     }
 
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ignore_list: &'a [String],
         monitor_channel: &'a AutoChannelInstance,
         whitelist_ip: &'a [String],
         telegram_sender: &'a BindTelegramHelper,
+        umami: &'a UmamiHelper,
         current_time: &'a str,
         tracker_controller: &'a (dyn EventHelperTrait + Send + Sync),
         thread_id: &'a str,
@@ -67,6 +101,7 @@ impl<'a> Arguments<'a> {
             monitor_channel,
             whitelist_ip,
             telegram_sender,
+            umami,
             current_time,
             tracker_controller,
             thread_id,
@@ -75,7 +110,8 @@ impl<'a> Arguments<'a> {
 }
 
 mod processor {
-    use super::Arguments;
+    use super::{Arguments, ClientState};
+    use crate::plugins::UmamiEvent;
     use crate::socketlib::SocketConn;
     use crate::types::{
         BanEntry, FromQueryString, NotifyClientEnterView, NotifyClientLeftView,
@@ -94,7 +130,7 @@ mod processor {
         pub(super) async fn user_enter(
             line: &str,
             argument: &Arguments<'_>,
-            client_map: &mut HashMap<i64, (String, bool)>,
+            client_map: &mut HashMap<i64, ClientState>,
         ) -> Result {
             let view = NotifyClientEnterView::from_query(line)
                 .map_err(|e| anyhow!("Got error while deserialize enter view: {e:?}"))?;
@@ -103,13 +139,24 @@ mod processor {
                     .ignore_list()
                     .iter()
                     .any(|element| element.eq(view.client_unique_identifier()));
-            client_map.insert(
-                view.client_id(),
-                (view.client_nickname().to_string(), is_server_query),
-            );
+            let now = chrono::Local::now().timestamp();
+            let state = ClientState {
+                nickname: view.client_nickname().to_string(),
+                is_server_query,
+                unique_identifier: view.client_unique_identifier().to_string(),
+                database_id: view.client_database_id(),
+                country: Some(view.client_country().to_string())
+                    .filter(|country| !country.is_empty()),
+                channel_id: view.channel_id(),
+                joined_at: Some(now),
+            };
+            client_map.insert(view.client_id(), state.clone());
             if is_server_query {
                 return Ok(());
             }
+            argument
+                .umami()
+                .send(UmamiEvent::Enter(state.user_event(view.client_id(), now)));
             tokio::join!(
                 argument
                     .monitor_channel()
@@ -152,20 +199,19 @@ mod processor {
         pub(super) async fn user_left(
             line: &str,
             argument: &Arguments<'_>,
-            client_map: &mut HashMap<i64, (String, bool)>,
+            client_map: &mut HashMap<i64, ClientState>,
         ) -> Result {
             let view = NotifyClientLeftView::from_query(line)
                 .map_err(|e| anyhow!("Got error while deserialize left view: {e:?}"))?;
-            if !client_map.contains_key(&view.client_id()) {
+            let Some(state) = client_map.get(&view.client_id()).cloned() else {
                 warn!(
                     "[{}] Can't find client: {:?}",
                     argument.thread_id(),
                     view.client_id()
                 );
                 return Ok(());
-            }
-            let nickname = client_map.get(&view.client_id()).unwrap();
-            if nickname.1 {
+            };
+            if state.is_server_query {
                 return Ok(());
             }
             argument
@@ -173,7 +219,7 @@ mod processor {
                 .send_left(
                     argument.current_time().to_string(),
                     &view,
-                    nickname.0.clone(),
+                    state.nickname.clone(),
                 )
                 .await
                 .tap_none(|| {
@@ -187,27 +233,51 @@ mod processor {
                 .insert(
                     view.client_id() as i32,
                     None,
-                    Some(nickname.0.clone()),
+                    Some(state.nickname.clone()),
                     None,
                 )
                 .await
                 .tap_none(|| warn!("[{}] Unable send message to tracker", argument.thread_id()));
+            let now = chrono::Local::now().timestamp();
+            argument.umami().send(UmamiEvent::Leave {
+                user: state.user_event(view.client_id(), now),
+                duration: state.joined_at.map(|joined| (now - joined).max(0)),
+                reason_id: view.reason_id(),
+                reason: view.reason().to_string(),
+            });
             client_map.remove(&view.client_id());
             Ok(())
         }
 
-        pub(super) async fn user_move(line: &str, argument: &Arguments<'_>) -> Result {
+        pub(super) async fn user_move(
+            line: &str,
+            argument: &Arguments<'_>,
+            client_map: &mut HashMap<i64, ClientState>,
+        ) -> Result {
             let view = NotifyClientMovedView::from_query(line)
                 .map_err(|e| anyhow!("Got error while deserialize moved view: {e:?}"))?;
-            argument
-                .monitor_channel()
-                .send(view.clone().into())
-                .await
-                .map(|sent| {
-                    if sent {
-                        trace!("[{}] Notify auto channel thread", argument.thread_id())
-                    }
-                })?;
+            if argument.monitor_channel().valid() {
+                argument
+                    .monitor_channel()
+                    .send(view.clone().into())
+                    .await
+                    .map(|sent| {
+                        if sent {
+                            trace!("[{}] Notify auto channel thread", argument.thread_id())
+                        }
+                    })?;
+            }
+            if let Some(state) = client_map.get_mut(&view.client_id()) {
+                let from_channel_id = state.channel_id;
+                state.channel_id = view.channel_id();
+                if !state.is_server_query && from_channel_id != view.channel_id() {
+                    let now = chrono::Local::now().timestamp();
+                    argument.umami().send(UmamiEvent::Move {
+                        user: state.user_event(view.client_id(), now),
+                        from_channel_id,
+                    });
+                }
+            }
             #[cfg(feature = "tracker")]
             argument
                 .tracker_controller()
@@ -273,7 +343,7 @@ use processor::Processor;
 
 async fn staff(
     line: &str,
-    client_map: &mut HashMap<i64, (String, bool)>,
+    client_map: &mut HashMap<i64, ClientState>,
     conn: &mut SocketConn,
     argument: &Arguments<'_>,
 ) -> anyhow::Result<()> {
@@ -285,8 +355,8 @@ async fn staff(
         return Processor::user_left(line, argument, client_map).await;
     }
 
-    if line.contains("notifyclientmoved") && argument.monitor_channel().valid() {
-        return Processor::user_move(line, argument).await;
+    if line.contains("notifyclientmoved") {
+        return Processor::user_move(line, argument, client_map).await;
     }
 
     if line.contains("notifytextmessage") && argument.monitor_channel().valid() {
@@ -301,10 +371,12 @@ async fn staff(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn observer_thread(
     mut conn: SocketConn,
     mut recv: mpsc::Receiver<PrivateMessageRequest>,
     telegram_sender: BindTelegramHelper,
+    umami: UmamiHelper,
     monitor_channel: AutoChannelInstance,
     config: Config,
     tracker_controller: Box<dyn EventHelperTrait + Send + Sync>,
@@ -325,7 +397,7 @@ pub async fn observer_thread(
     .await
     .map_err(|e| anyhow!("Got error while change nickname: {e:?}"))?;
 
-    let mut client_map: HashMap<i64, (String, bool)> = HashMap::new();
+    let mut client_map: HashMap<i64, ClientState> = HashMap::new();
 
     for client in conn
         .query_clients()
@@ -336,10 +408,40 @@ pub async fn observer_thread(
             continue;
         }
 
-        client_map.insert(
-            client.client_id(),
-            (client.client_nickname().to_string(), false),
-        );
+        // Resolve the unique identifier so per-user Umami sessions stay stable
+        // across restarts.
+        let unique_identifier = if umami.enabled() {
+            conn.query_client_info(client.client_id())
+                .await
+                .inspect_err(|e| {
+                    warn!(
+                        "[{thread_id}] Unable query info of client {}: {e:?}",
+                        client.client_id()
+                    )
+                })
+                .ok()
+                .flatten()
+                .map(|info| info.client_unique_identifier().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let state = ClientState {
+            nickname: client.client_nickname().to_string(),
+            is_server_query: false,
+            unique_identifier,
+            database_id: Some(client.client_database_id()),
+            country: None,
+            channel_id: client.channel_id(),
+            joined_at: None,
+        };
+
+        umami.send(UmamiEvent::Online(
+            state.user_event(client.client_id(), chrono::Local::now().timestamp()),
+        ));
+
+        client_map.insert(client.client_id(), state);
         tracker_controller
             .insert(
                 client.client_id() as i32,
@@ -411,6 +513,7 @@ pub async fn observer_thread(
             &monitor_channel,
             &whitelist_ip,
             &telegram_sender,
+            &umami,
             &current_time,
             tracker_controller.as_ref(),
             &thread_id,

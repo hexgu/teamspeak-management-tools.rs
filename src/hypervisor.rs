@@ -7,6 +7,7 @@ mod inner {
     use crate::configure::config::RawQuery;
     use crate::observer::{PrivateMessageRequest, observer_thread};
     use crate::plugins::KVMap;
+    use crate::plugins::UmamiWorker;
     #[cfg(feature = "tracker")]
     use crate::plugins::tracker::DatabaseHelper;
     use crate::socketlib::SocketConn;
@@ -103,6 +104,9 @@ mod inner {
         #[cfg(not(feature = "tracker"))]
         let (user_tracker, tracker_controller) = PseudoEventHelper::new();
 
+        let (umami_worker, umami_helper) =
+            UmamiWorker::spawn(config.umami(), config.server().server_id(), &thread_id);
+
         let auto_channel_future = auto_channel_staff(
             auto_channel_connection,
             trigger_receiver,
@@ -126,6 +130,7 @@ mod inner {
             observer_connection,
             private_message_receiver,
             telegram_sender,
+            umami_helper.clone(),
             auto_channel_instance,
             config.clone(),
             Box::new(tracker_controller.clone()),
@@ -146,6 +151,7 @@ mod inner {
                     .terminate()
                     .await
                     .tap_none(|| error!("Send tracker terminate error"));
+                umami_helper.terminate().await;
                 trace!("Send signal!");
                 notifier.notified().await;
                 error!("Force exit program.");
@@ -170,9 +176,13 @@ mod inner {
             }
         }
 
-        for ret in tokio::try_join!(auto_channel_handler, user_tracker.wait(),)
-            .map_err(|e| anyhow!("[{thread_id}] try_join! failed: {e:?}"))?
-            .to_vec()
+        for ret in tokio::try_join!(
+            auto_channel_handler,
+            user_tracker.wait(),
+            umami_worker.wait(),
+        )
+        .map_err(|e| anyhow!("[{thread_id}] try_join! failed: {e:?}"))?
+        .to_vec()
         {
             ret?;
         }
