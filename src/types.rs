@@ -257,6 +257,8 @@ pub mod notifies {
         client_nickname: String,
         client_unique_identifier: String,
         client_country: String,
+        #[serde(rename = "client_database_id", default)]
+        client_database_id: Option<i64>,
     }
 
     impl NotifyClientEnterView {
@@ -271,6 +273,9 @@ pub mod notifies {
         }
         pub fn client_unique_identifier(&self) -> &str {
             &self.client_unique_identifier
+        }
+        pub fn client_database_id(&self) -> Option<i64> {
+            self.client_database_id
         }
 
         pub fn channel_id(&self) -> i64 {
@@ -627,7 +632,8 @@ mod client_info {
         client_output_only_muted: bool,*/
         client_input_hardware: bool,
         client_output_hardware: bool,
-        //client_unique_identifier: String,
+        #[serde(rename = "client_unique_identifier", default)]
+        client_unique_identifier: String,
         client_away: bool,
         client_idle_time: i64,
     }
@@ -640,6 +646,10 @@ mod client_info {
                 || !self.client_output_hardware
                 || !self.client_input_hardware
                 || self.client_idle_time / 1000 > 300
+        }
+
+        pub fn client_unique_identifier(&self) -> &str {
+            &self.client_unique_identifier
         }
     }
 

@@ -9,6 +9,7 @@ pub mod config {
     use crate::plugins::{Backend, ForkConnection};
 
     const DEFAULT_TELEGRAM_SERVER: &str = "https://api.telegram.org/";
+    const DEFAULT_UMAMI_HOSTNAME: &str = "teamspeak";
 
     #[derive(Clone, Debug, Deserialize)]
     #[serde(untagged)]
@@ -193,6 +194,72 @@ pub mod config {
         }
     }
 
+    /// Umami events API (`POST /api/send`) settings.
+    ///
+    /// See <https://docs.umami.is/docs/api/sending-stats>.
+    #[derive(Clone, Debug, Default, Deserialize)]
+    pub struct Umami {
+        #[serde(default)]
+        enable: bool,
+        #[serde(alias = "api-url", alias = "api-server", alias = "url")]
+        api_url: Option<String>,
+        #[serde(alias = "website-id")]
+        website_id: Option<String>,
+        hostname: Option<String>,
+        #[serde(alias = "user-agent")]
+        user_agent: Option<String>,
+    }
+
+    impl Umami {
+        pub fn enable(&self) -> bool {
+            self.enable
+        }
+
+        pub fn enabled(&self) -> bool {
+            self.enable
+                && self
+                    .api_url
+                    .as_deref()
+                    .is_some_and(|url| !url.trim().is_empty())
+                && self
+                    .website_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+        }
+
+        /// Normalize the configured URL into an `/api/send` endpoint.
+        ///
+        /// Accepts either a full endpoint, an instance base URL or a URL ending with `/api`.
+        pub fn endpoint(&self) -> Option<String> {
+            let api_url = self.api_url.as_deref()?.trim().trim_end_matches('/');
+            if api_url.is_empty() {
+                return None;
+            }
+            if api_url.ends_with("/api/send") {
+                Some(api_url.to_string())
+            } else if api_url.ends_with("/api") {
+                Some(format!("{api_url}/send"))
+            } else {
+                Some(format!("{api_url}/api/send"))
+            }
+        }
+
+        pub fn website_id(&self) -> &str {
+            self.website_id.as_deref().unwrap_or_default()
+        }
+
+        pub fn hostname(&self) -> &str {
+            self.hostname.as_deref().unwrap_or(DEFAULT_UMAMI_HOSTNAME)
+        }
+
+        pub fn user_agent(&self) -> String {
+            match self.user_agent.as_deref() {
+                Some(user_agent) if !user_agent.trim().is_empty() => user_agent.to_string(),
+                _ => format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+            }
+        }
+    }
+
     #[derive(Clone, Debug, Default, Deserialize)]
     pub struct MutePorter {
         enable: bool,
@@ -234,6 +301,8 @@ pub mod config {
         telegram: Telegram,
         #[serde(alias = "raw-query")]
         raw_query: RawQuery,
+        #[serde(default)]
+        umami: Option<Umami>,
         #[serde(default)]
         additional: Vec<String>,
     }
@@ -301,6 +370,10 @@ pub mod config {
             &self.mute_porter
         }
 
+        pub fn umami(&self) -> Option<&Umami> {
+            self.umami.as_ref().filter(|umami| umami.enabled())
+        }
+
         pub fn additional(&self) -> &[String] {
             &self.additional
         }
@@ -333,7 +406,17 @@ pub mod config {
             let mut buf = String::new();
 
             file.read_to_string(&mut buf).await?;
-            toml::from_str(&buf).map_err(|e| anyhow!("Deserialize failure: {e:?}"))
+            let config: Self =
+                toml::from_str(&buf).map_err(|e| anyhow!("Deserialize failure: {e:?}"))?;
+            if let Some(umami) = &config.umami
+                && umami.enable()
+                && !umami.enabled()
+            {
+                log::warn!(
+                    "{path:?}: Umami tracking requires both api-url and website-id, tracking is disabled"
+                );
+            }
+            Ok(config)
         }
 
         pub async fn load_kv_map(&self) -> anyhow::Result<(Backend, Box<dyn ForkConnection>)> {
@@ -352,6 +435,76 @@ pub mod config {
             Config::try_from(value.as_ref())
         }
     }*/
+
+    #[cfg(test)]
+    mod test {
+        use super::Umami;
+
+        fn parse(value: &str) -> Umami {
+            toml::from_str(value).unwrap()
+        }
+
+        #[test]
+        fn test_umami_endpoint() {
+            let cases = [
+                (
+                    "https://umami.example.com",
+                    "https://umami.example.com/api/send",
+                ),
+                (
+                    "https://umami.example.com/",
+                    "https://umami.example.com/api/send",
+                ),
+                (
+                    "https://umami.example.com/api",
+                    "https://umami.example.com/api/send",
+                ),
+                (
+                    "https://umami.example.com/api/send",
+                    "https://umami.example.com/api/send",
+                ),
+                (
+                    "https://gateway.umami.is",
+                    "https://gateway.umami.is/api/send",
+                ),
+            ];
+            for (url, expected) in cases {
+                let umami = parse(&format!(
+                    r#"enable = true
+api-url = "{url}"
+website-id = "id""#
+                ));
+                assert!(umami.enabled());
+                assert_eq!(umami.endpoint().as_deref(), Some(expected));
+            }
+        }
+
+        #[test]
+        fn test_umami_disabled_and_defaults() {
+            let umami = parse(
+                r#"api-url = "https://umami.example.com"
+website-id = "id""#,
+            );
+            assert!(!umami.enabled());
+
+            let umami = parse(
+                r#"enable = true
+api-url = "https://umami.example.com""#,
+            );
+            assert!(!umami.enabled());
+
+            let umami = parse(
+                r#"enable = true
+api-url = "https://umami.example.com"
+website-id = "id""#,
+            );
+            assert_eq!(umami.hostname(), "teamspeak");
+            assert_eq!(
+                umami.user_agent(),
+                format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
 }
 
 pub use config::Config;
