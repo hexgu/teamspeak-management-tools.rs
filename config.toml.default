@@ -43,3 +43,10 @@ target = 0
 # port = 10011
 # user = "serveradmin"
 # password = "114514"
+
+# [umami]
+# enable = true
+# api-url = "https://umami.example.com"
+# website-id = "00000000-0000-0000-0000-000000000000"
+# hostname = "teamspeak"
+# user-agent = ""

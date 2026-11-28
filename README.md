@@ -10,6 +10,8 @@ You and other users can get a temporary channel automatically when you join the 
 
 You can receive a message when user enter or left your server on [telegram](https://telegram.org/).
 
+You can send per-user enter/leave/move events to [Umami](https://umami.is) through its events API, with each TeamSpeak user tracked as a distinct Umami visitor.
+
 
 ## Configuration
 
@@ -58,6 +60,13 @@ port = 10011 # TeamSpeak ServerQuery(Raw) Port
 user = "serveradmin" # TeamSpeak ServerQuery Username
 password = "114514" # TeamSpeak ServerQuery Password
 
+# [umami]
+# enable = true
+# api-url = "https://umami.example.com" # Use https://gateway.umami.is for Umami Cloud
+# website-id = "00000000-0000-0000-0000-000000000000"
+# hostname = "teamspeak" # Optional, defaults to "teamspeak"
+# user-agent = "" # Optional, Umami rejects requests without a proper User-Agent
+
 # web-query section removed since 3.0.0
 ```
 
@@ -93,6 +102,12 @@ password = "114514" # TeamSpeak ServerQuery Password
 |         port         |    integer     | Required | TeamSpeak ServerQuery(Raw) Port                                                                                                                                                                                                                                                                                          |
 |         user         |     string     | Required | TeamSpeak ServerQuery Username                                                                                                                                                                                                                                                                                           |
 |       password       |     string     | Required | TeamSpeak ServerQuery Password                                                                                                                                                                                                                                                                                           |
+|        umami         |     table      | Optional | Send per-user events (`ts_user_enter`, `ts_user_leave`, `ts_user_move`, `ts_user_online`) to [Umami](https://umami.is) through the events API. Each TeamSpeak user is linked to a stable Umami distinct ID and its own session. |
+|        enable        |    boolean     | Required | Enable Umami tracking.                                                                                                                                                                                                                                                                                                    |
+|       api-url        |     string     | Required | Umami instance address, e.g. `https://umami.example.com`. Use `https://gateway.umami.is` for Umami Cloud. A full `.../api/send` URL is also accepted.                                                                                                                                                                    |
+|      website-id      |     string     | Required | Umami website ID which receives the events.                                                                                                                                                                                                                                                                               |
+|       hostname       |     string     | Optional | Hostname recorded by Umami, defaults to `teamspeak`.                                                                                                                                                                                                                                                                     |
+|      user-agent      |     string     | Optional | User-Agent used to send events, Umami rejects requests without a proper one.                                                                                                                                                                                                                                             |
 
 ### Configuring the server
 
